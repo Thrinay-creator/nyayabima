@@ -90,8 +90,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ consent_granted: consentGranted, allowed_providers: allowedProviders }),
     }),
-  getChecklist: (caseId: string) =>
-    request<import('../types').EscalationChecklist>(`/api/cases/${caseId}/checklist`),
+  getChecklist: (caseId: string, language?: string) =>
+    request<import('../types').EscalationChecklist>(
+      `/api/cases/${caseId}/checklist${language ? `?language=${language}` : ''}`
+    ),
 
   uploadDocument: (caseId: string, file: File, documentType?: string) => {
     const form = new FormData();
@@ -128,6 +130,11 @@ export const api = {
     }),
   getAnalysis: (analysisId: string) =>
     request<import('../types').AnalysisResult>(`/api/analysis/${analysisId}`),
+  translateAnalysis: (analysisId: string, language: string) =>
+    request<import('../types').AnalysisResult>(`/api/analysis/${analysisId}/translate`, {
+      method: 'POST',
+      body: JSON.stringify({ language }),
+    }),
 
   generateAppeal: (analysisId: string, body?: { language?: string; policyholder_name?: string; policyholder_address?: string }) =>
     request<import('../types').AppealItem>(`/api/analysis/${analysisId}/appeal`, {

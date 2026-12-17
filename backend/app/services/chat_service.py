@@ -1,12 +1,17 @@
 import json
 from uuid import UUID
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy.orm import Session
 
 from app.services.ai import AIProviderManager, ai_manager
 from app.services.ai.privacy import redact_pii
-from app.services.analyzer import LANGUAGE_NAMES, _extract_json_block, verify_citation_against_chunks
+from app.services.analyzer import (
+    LANGUAGE_NAMES,
+    _extract_json_block,
+    _normalize_text_field,
+    verify_citation_against_chunks,
+)
 from app.services.rag import hybrid_retrieve
 
 
@@ -21,6 +26,11 @@ class LLMChatOutput(BaseModel):
     answer: str
     citations: list[ChatCitation] = Field(default_factory=list)
     uncertainty: str = ""
+
+    @field_validator("uncertainty", mode="before")
+    @classmethod
+    def validate_uncertainty(cls, value: object) -> str:
+        return _normalize_text_field(value, "uncertainty")
 
 
 def answer_case_question(

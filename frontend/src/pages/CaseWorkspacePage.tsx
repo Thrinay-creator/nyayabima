@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import {
   AlertCircle,
@@ -9,6 +9,7 @@ import {
   ListChecks,
   MessageSquare,
   Play,
+  RefreshCw,
   Save,
   Send,
   Trash2,
@@ -18,6 +19,7 @@ import { api, ApiError } from '../api/client';
 import { AppLayout } from '../components/Layout';
 import { AIProviderAlert, EvidenceCard, StatusBadge } from '../components/UI';
 import { useAuth } from '../context/AuthContext';
+import { t } from '../i18n/translations';
 import type {
   AnalysisResult,
   AppealItem,
@@ -26,6 +28,7 @@ import type {
   DocumentChunk,
   DocumentItem,
   EscalationChecklist,
+  LanguageCode,
 } from '../types';
 
 type TabKey = 'documents' | 'analysis' | 'appeal' | 'chat' | 'escalation';
@@ -51,6 +54,11 @@ export function CaseWorkspacePage() {
   const [consentModalOpen, setConsentModalOpen] = useState(false);
   const [allowGemini, setAllowGemini] = useState(true);
   const [allowGroq, setAllowGroq] = useState(true);
+
+  // Dynamic translation state (keeps old analysis visible without blank flash)
+  const [translating, setTranslating] = useState(false);
+  const [translationError, setTranslationError] = useState<string | null>(null);
+  const translatingTargetRef = useRef<string | null>(null);
 
   // Appeal edit state
   const [subjectLine, setSubjectLine] = useState('');
@@ -86,7 +94,16 @@ export function CaseWorkspacePage() {
           api.listAppeals(latestId),
           api.getChat(latestId),
         ]);
-        setAnalysis(fullAnalysis);
+        if (fullAnalysis.language !== language && detail.case.ai_consent_granted) {
+          try {
+            const translated = await api.translateAnalysis(latestId, language);
+            setAnalysis(translated);
+          } catch {
+            setAnalysis(fullAnalysis);
+          }
+        } else {
+          setAnalysis(fullAnalysis);
+        }
         setMessages(chatList);
         if (appealsList.length > 0) {
           const ap = appealsList[0];
@@ -96,7 +113,7 @@ export function CaseWorkspacePage() {
           setReviewChecked(ap.review_status === 'reviewed_by_user');
         }
       }
-      const chk = await api.getChecklist(caseId);
+      const chk = await api.getChecklist(caseId, language);
       setChecklist(chk);
     } catch (e) {
       setError(e instanceof ApiError ? e.message : 'Failed to load case.');
@@ -110,6 +127,46 @@ export function CaseWorkspacePage() {
       loadCase();
     }
   }, [caseId, sessionLoading]);
+
+  const performAnalysisTranslation = async (targetLang: LanguageCode) => {
+    if (!analysis || analysis.language === targetLang) return;
+    if (translatingTargetRef.current === targetLang) return;
+    if (!claimCase?.ai_consent_granted) return;
+
+    translatingTargetRef.current = targetLang;
+    setTranslating(true);
+    setTranslationError(null);
+    try {
+      const translated = await api.translateAnalysis(analysis.analysis_id, targetLang);
+      setAnalysis(translated);
+    } catch (e) {
+      setTranslationError(e instanceof ApiError ? e.message : 'Translation failed.');
+    } finally {
+      translatingTargetRef.current = null;
+      setTranslating(false);
+    }
+  };
+
+  // Dynamic language switch inside active case:
+  // Preserves caseId, documents, chat history, unsaved inputs, and active tab.
+  useEffect(() => {
+    if (!caseId || loading) return;
+
+    // 1. Immediately refresh deterministic escalation checklist in selected language
+    api
+      .getChecklist(caseId, language)
+      .then(setChecklist)
+      .catch(() => {
+        // preserve existing checklist if request fails
+      });
+
+    // 2. Translate loaded analysis on-demand (cached on backend, never re-runs RAG)
+    if (analysis && analysis.language !== language) {
+      performAnalysisTranslation(language);
+    } else {
+      setTranslationError(null);
+    }
+  }, [language]);
 
   const handleUpload = async (file: File, expectedType: 'policy' | 'rejection_letter' | 'supporting_doc') => {
     if (!caseId) return;
@@ -289,7 +346,7 @@ export function CaseWorkspacePage() {
 
   const handleDeleteMyCase = async () => {
     if (!caseId) return;
-    if (!confirm('Delete this claim case and all uploaded documents, embeddings, and appeals?')) return;
+    if (!confirm(t(language, 'confirmDeleteCase'))) return;
     await api.deleteCase(caseId);
     navigate('/dashboard');
   };
@@ -311,11 +368,11 @@ export function CaseWorkspacePage() {
         {/* Case Header */}
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
-            <div className="flex items-center gap-2.5">
-              <h1 className="text-2xl font-bold">{claimCase?.title}</h1>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h1 className="font-bold">{claimCase?.title}</h1>
               {claimCase && <StatusBadge status={claimCase.claim_status} />}
             </div>
-            <p className="text-sm text-base-content/70 mt-1">
+            <p className="nb-meta text-base-content/75 mt-1">
               {claimCase?.insurance_type.toUpperCase()}
               {claimCase?.insurer_name ? ` • ${claimCase.insurer_name}` : ''}
               {claimCase?.policy_number ? ` • Policy: ${claimCase.policy_number}` : ''}
@@ -329,7 +386,7 @@ export function CaseWorkspacePage() {
               className="btn btn-ghost btn-sm text-error gap-1.5"
             >
               <Trash2 className="w-4 h-4" />
-              Delete My Case
+              {t(language, 'deleteMyCase')}
             </button>
             <button
               type="button"
@@ -338,32 +395,59 @@ export function CaseWorkspacePage() {
               className="btn btn-primary gap-2"
             >
               <Play className="w-4 h-4" />
-              {busyAction === 'analyze' ? 'Analyzing via Hybrid RAG...' : 'Run Claim Analysis'}
+              {busyAction === 'analyze' ? t(language, 'analyzingHybridRag') : t(language, 'runClaimAnalysis')}
             </button>
           </div>
         </div>
 
         <AIProviderAlert error={providerError} />
-        {aiStage && (
-          <div className="alert bg-base-200 border border-base-300 text-xs py-2.5 flex justify-between">
-            <span className="font-medium">AI Processing Status: {aiStage}</span>
-            {busyAction === 'analyze' && <span className="loading loading-dots loading-xs text-primary" />}
+
+        {translating && (
+          <div className="alert bg-base-200 border border-base-300 text-sm py-2.5 flex justify-between">
+            <span className="font-medium">{t(language, 'translatingBanner')}</span>
+            <span className="loading loading-spinner loading-xs text-primary" />
           </div>
         )}
-        {claimCase && !claimCase.ai_consent_granted && (
-          <div className="alert alert-info text-xs py-2.5 flex flex-wrap justify-between gap-2">
+
+        {translationError && (
+          <div role="alert" className="alert alert-warning text-sm py-2.5 flex flex-wrap justify-between gap-2">
             <span>
-              <strong>AI Processing Consent Required:</strong> Before analyzing clauses, please review and grant
-              consent to send minimal, PII-redacted excerpts to external free-tier AI providers.
+              <strong>{t(language, 'translationFailed')}</strong> {translationError}
             </span>
-            <button type="button" onClick={() => setConsentModalOpen(true)} className="btn btn-xs btn-primary">
-              Review &amp; Grant Consent
+            <button
+              type="button"
+              onClick={() => performAnalysisTranslation(language)}
+              className="btn btn-xs btn-outline gap-1"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              {t(language, 'retryTranslation')}
             </button>
           </div>
         )}
+
+        {aiStage && (
+          <div className="alert bg-base-200 border border-base-300 text-sm py-2.5 flex justify-between">
+            <span className="font-medium">
+              {t(language, 'aiStatusPrefix')} {aiStage}
+            </span>
+            {busyAction === 'analyze' && <span className="loading loading-dots loading-xs text-primary" />}
+          </div>
+        )}
+
+        {claimCase && !claimCase.ai_consent_granted && (
+          <div className="alert alert-info text-sm py-3 flex flex-wrap justify-between gap-2">
+            <span>
+              <strong>{t(language, 'consentRequiredTitle')}</strong> {t(language, 'consentRequiredDesc')}
+            </span>
+            <button type="button" onClick={() => setConsentModalOpen(true)} className="btn btn-sm btn-primary">
+              {t(language, 'reviewGrantConsent')}
+            </button>
+          </div>
+        )}
+
         {error && (
-          <div role="alert" className="alert alert-error text-sm">
-            <AlertCircle className="w-4 h-4 shrink-0" />
+          <div role="alert" className="alert alert-error text-base">
+            <AlertCircle className="w-5 h-5 shrink-0" />
             <span>{error}</span>
           </div>
         )}
@@ -373,47 +457,47 @@ export function CaseWorkspacePage() {
           <button
             type="button"
             role="tab"
-            className={`tab gap-1.5 ${tab === 'documents' ? 'tab-active font-semibold text-primary' : ''}`}
+            className={`tab text-sm sm:text-base gap-1.5 ${tab === 'documents' ? 'tab-active font-semibold text-primary' : ''}`}
             onClick={() => setTab('documents')}
           >
             <UploadCloud className="w-4 h-4" />
-            Documents ({documents.length})
+            {t(language, 'tabDocuments')} ({documents.length})
           </button>
           <button
             type="button"
             role="tab"
-            className={`tab gap-1.5 ${tab === 'analysis' ? 'tab-active font-semibold text-primary' : ''}`}
+            className={`tab text-sm sm:text-base gap-1.5 ${tab === 'analysis' ? 'tab-active font-semibold text-primary' : ''}`}
             onClick={() => setTab('analysis')}
           >
             <FileText className="w-4 h-4" />
-            Analysis &amp; Evidence
+            {t(language, 'tabAnalysis')}
           </button>
           <button
             type="button"
             role="tab"
-            className={`tab gap-1.5 ${tab === 'appeal' ? 'tab-active font-semibold text-primary' : ''}`}
+            className={`tab text-sm sm:text-base gap-1.5 ${tab === 'appeal' ? 'tab-active font-semibold text-primary' : ''}`}
             onClick={() => setTab('appeal')}
           >
             <Save className="w-4 h-4" />
-            Appeal Editor
+            {t(language, 'tabAppeal')}
           </button>
           <button
             type="button"
             role="tab"
-            className={`tab gap-1.5 ${tab === 'chat' ? 'tab-active font-semibold text-primary' : ''}`}
+            className={`tab text-sm sm:text-base gap-1.5 ${tab === 'chat' ? 'tab-active font-semibold text-primary' : ''}`}
             onClick={() => setTab('chat')}
           >
             <MessageSquare className="w-4 h-4" />
-            AI Assistant
+            {t(language, 'tabChat')}
           </button>
           <button
             type="button"
             role="tab"
-            className={`tab gap-1.5 ${tab === 'escalation' ? 'tab-active font-semibold text-primary' : ''}`}
+            className={`tab text-sm sm:text-base gap-1.5 ${tab === 'escalation' ? 'tab-active font-semibold text-primary' : ''}`}
             onClick={() => setTab('escalation')}
           >
             <ListChecks className="w-4 h-4" />
-            Escalation Guide
+            {t(language, 'tabEscalation')}
           </button>
         </div>
 
@@ -422,20 +506,23 @@ export function CaseWorkspacePage() {
           <div className="space-y-6">
             <div className="grid md:grid-cols-3 gap-4">
               <DropzoneCard
-                title="1. Insurance Policy PDF"
-                subtitle="Full policy wording, schedule & exclusions (PDF up to 10 MB)"
+                title={t(language, 'uploadPolicyTitle')}
+                subtitle={t(language, 'uploadPolicySub')}
+                chooseLabel={t(language, 'choosePdfDrag')}
                 busy={busyAction === 'upload-policy'}
                 onSelectFile={(f) => handleUpload(f, 'policy')}
               />
               <DropzoneCard
-                title="2. Claim Rejection Letter PDF"
-                subtitle="Insurer or TPA repudiation / denial letter (PDF up to 10 MB)"
+                title={t(language, 'uploadRejectionTitle')}
+                subtitle={t(language, 'uploadRejectionSub')}
+                chooseLabel={t(language, 'choosePdfDrag')}
                 busy={busyAction === 'upload-rejection_letter'}
                 onSelectFile={(f) => handleUpload(f, 'rejection_letter')}
               />
               <DropzoneCard
-                title="3. Supporting Documents (Optional)"
-                subtitle="Discharge summary, bills, diagnostic reports, or FIR (PDF up to 10 MB)"
+                title={t(language, 'uploadSupportingTitle')}
+                subtitle={t(language, 'uploadSupportingSub')}
+                chooseLabel={t(language, 'choosePdfDrag')}
                 busy={busyAction === 'upload-supporting_doc'}
                 onSelectFile={(f) => handleUpload(f, 'supporting_doc')}
               />
@@ -444,22 +531,22 @@ export function CaseWorkspacePage() {
             {documents.length > 0 && (
               <div className="card bg-base-100 border border-base-300">
                 <div className="card-body p-5 space-y-3">
-                  <h3 className="font-bold text-base">Uploaded Case Documents</h3>
+                  <h3 className="font-bold">{t(language, 'uploadedDocsTitle')}</h3>
                   <div className="overflow-x-auto">
-                    <table className="table table-sm">
+                    <table className="table table-md">
                       <thead>
                         <tr>
-                          <th>File</th>
-                          <th>Type</th>
-                          <th>Pages / OCR</th>
-                          <th>Status</th>
-                          <th>Action</th>
+                          <th>{t(language, 'colFile')}</th>
+                          <th>{t(language, 'colType')}</th>
+                          <th>{t(language, 'colPagesOcr')}</th>
+                          <th>{t(language, 'colStatus')}</th>
+                          <th>{t(language, 'colAction')}</th>
                         </tr>
                       </thead>
                       <tbody>
                         {documents.map((doc) => (
                           <tr key={doc.document_id}>
-                            <td className="font-medium">{doc.original_filename}</td>
+                            <td className="font-medium text-base">{doc.original_filename}</td>
                             <td>
                               <span className="badge badge-outline badge-sm">{doc.document_type}</span>
                               {doc.needs_type_confirmation && (
@@ -469,20 +556,20 @@ export function CaseWorkspacePage() {
                                     className="btn btn-xs btn-warning"
                                     onClick={() => handleConfirmType(doc.document_id, 'policy')}
                                   >
-                                    Confirm Policy
+                                    Policy
                                   </button>
                                   <button
                                     type="button"
                                     className="btn btn-xs btn-warning"
                                     onClick={() => handleConfirmType(doc.document_id, 'rejection_letter')}
                                   >
-                                    Confirm Rejection
+                                    Rejection
                                   </button>
                                 </div>
                               )}
                             </td>
-                            <td className="text-xs">
-                              {doc.page_count} pg {doc.ocr_used ? '• OCR used' : '• Digital'}
+                            <td className="nb-meta">
+                              {doc.page_count} pg {doc.ocr_used ? '• OCR' : '• Digital'}
                             </td>
                             <td>
                               <StatusBadge status={doc.processing_status} />
@@ -490,10 +577,10 @@ export function CaseWorkspacePage() {
                             <td>
                               <button
                                 type="button"
-                                className="btn btn-xs btn-ghost text-primary"
+                                className="btn btn-sm btn-ghost text-primary"
                                 onClick={() => handleInspectCitation(doc.document_id, 1)}
                               >
-                                Inspect
+                                {t(language, 'inspectBtn')}
                               </button>
                             </td>
                           </tr>
@@ -513,28 +600,28 @@ export function CaseWorkspacePage() {
             {!analysis ? (
               <div className="card bg-base-200 border border-base-300">
                 <div className="card-body items-center text-center py-10 space-y-3">
-                  <p className="text-sm text-base-content/75">
-                    Upload your policy and rejection letter, then click <strong>Run Claim Analysis</strong>.
+                  <p className="nb-prose text-base-content/80">
+                    {t(language, 'noAnalysisYet')}
                   </p>
                   <button
                     type="button"
                     onClick={handleAnalyze}
                     disabled={busyAction === 'analyze' || documents.length === 0}
-                    className="btn btn-primary btn-sm"
+                    className="btn btn-primary btn-md"
                   >
-                    Run Claim Analysis
+                    {t(language, 'runClaimAnalysis')}
                   </button>
                 </div>
               </div>
             ) : (
               <>
                 <div className="card bg-base-200 border border-base-300">
-                  <div className="card-body p-5 space-y-3">
+                  <div className="card-body p-5 md:p-6 space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <h2 className="font-bold text-lg">Rejection Summary</h2>
-                      <div className="flex items-center gap-2">
+                      <h2 className="font-bold">{t(language, 'rejectionSummary')}</h2>
+                      <div className="flex flex-wrap items-center gap-2">
                         {analysis.provider_used && (
-                          <span className="badge badge-outline badge-sm">
+                          <span className="badge badge-outline badge-md">
                             {analysis.provider_used}: {analysis.model_used}
                           </span>
                         )}
@@ -544,19 +631,19 @@ export function CaseWorkspacePage() {
                           disabled={busyAction === 'appeal'}
                           className="btn btn-primary btn-sm"
                         >
-                          {busyAction === 'appeal' ? 'Drafting Appeal...' : 'Generate Appeal Letter'}
+                          {busyAction === 'appeal' ? t(language, 'draftingAppeal') : t(language, 'generateAppealLetter')}
                         </button>
                       </div>
                     </div>
-                    <div className="p-3 rounded-box bg-base-100 border border-base-300 text-sm">
-                      <span className="font-semibold text-error">Stated Rejection Reason: </span>
+                    <div className="p-4 rounded-box bg-base-100 border border-base-300 text-base">
+                      <span className="font-semibold text-error">{t(language, 'statedRejectionReason')} </span>
                       {analysis.rejection_reason}
                     </div>
-                    <p className="text-sm leading-relaxed">{analysis.plain_language_summary}</p>
+                    <p className="nb-prose">{analysis.plain_language_summary}</p>
                     {analysis.uncertainty_notes && (
-                      <div className="alert alert-info text-xs py-2">
+                      <div className="alert alert-info text-sm py-3">
                         <span>
-                          <strong>Uncertainty &amp; Scope Note:</strong> {analysis.uncertainty_notes}
+                          <strong>{t(language, 'uncertaintyScopeNote')}</strong> {analysis.uncertainty_notes}
                         </span>
                       </div>
                     )}
@@ -567,7 +654,7 @@ export function CaseWorkspacePage() {
                 <div className="grid lg:grid-cols-3 gap-4">
                   <div className="space-y-3">
                     <h3 className="font-bold text-sm uppercase tracking-wide text-success">
-                      Supporting Clauses ({analysis.supporting_evidence.length})
+                      {t(language, 'supportingClauses')} ({analysis.supporting_evidence.length})
                     </h3>
                     {analysis.supporting_evidence.map((ev, i) => (
                       <EvidenceCard
@@ -580,7 +667,7 @@ export function CaseWorkspacePage() {
                   </div>
                   <div className="space-y-3">
                     <h3 className="font-bold text-sm uppercase tracking-wide text-error">
-                      Contradicting Clauses ({analysis.contradicting_evidence.length})
+                      {t(language, 'contradictingClauses')} ({analysis.contradicting_evidence.length})
                     </h3>
                     {analysis.contradicting_evidence.map((ev, i) => (
                       <EvidenceCard
@@ -593,7 +680,7 @@ export function CaseWorkspacePage() {
                   </div>
                   <div className="space-y-3">
                     <h3 className="font-bold text-sm uppercase tracking-wide text-warning">
-                      Conditional Clauses ({analysis.conditional_evidence.length})
+                      {t(language, 'conditionalClauses')} ({analysis.conditional_evidence.length})
                     </h3>
                     {analysis.conditional_evidence.map((ev, i) => (
                       <EvidenceCard
@@ -610,7 +697,7 @@ export function CaseWorkspacePage() {
                 {analysis.neutral_evidence && analysis.neutral_evidence.length > 0 && (
                   <div className="space-y-3">
                     <h3 className="font-bold text-sm uppercase tracking-wide text-base-content/70">
-                      Neutral Evidence ({analysis.neutral_evidence.length})
+                      {t(language, 'neutralEvidence')} ({analysis.neutral_evidence.length})
                     </h3>
                     <div className="grid md:grid-cols-2 gap-3">
                       {analysis.neutral_evidence.map((ev, i) => (
@@ -628,9 +715,9 @@ export function CaseWorkspacePage() {
                 {/* Appeal Recommendations */}
                 {analysis.appeal_recommendations && analysis.appeal_recommendations.length > 0 && (
                   <div className="card bg-base-200 border border-base-300">
-                    <div className="card-body p-5 space-y-2">
-                      <h3 className="font-bold text-base">Appeal Recommendations</h3>
-                      <ul className="list-disc pl-5 text-sm space-y-1">
+                    <div className="card-body p-5 space-y-2.5">
+                      <h3 className="font-bold">{t(language, 'appealRecommendations')}</h3>
+                      <ul className="list-disc pl-5 nb-prose space-y-1.5">
                         {analysis.appeal_recommendations.map((rec, i) => (
                           <li key={i}>{rec}</li>
                         ))}
@@ -642,9 +729,9 @@ export function CaseWorkspacePage() {
                 {/* Missing Information */}
                 {analysis.missing_information.length > 0 && (
                   <div className="card bg-base-200 border border-base-300">
-                    <div className="card-body p-5 space-y-2">
-                      <h3 className="font-bold text-base">Missing Information &amp; Evidence Needed</h3>
-                      <ul className="list-disc pl-5 text-sm space-y-1">
+                    <div className="card-body p-5 space-y-2.5">
+                      <h3 className="font-bold">{t(language, 'missingInfoTitle')}</h3>
+                      <ul className="list-disc pl-5 nb-prose space-y-1.5">
                         {analysis.missing_information.map((m, i) => (
                           <li key={i}>{m}</li>
                         ))}
@@ -656,15 +743,15 @@ export function CaseWorkspacePage() {
                 {/* Verified Citations Table */}
                 <div className="card bg-base-100 border border-base-300">
                   <div className="card-body p-5 space-y-3">
-                    <h3 className="font-bold text-base">Independent Citation Verification</h3>
+                    <h3 className="font-bold">{t(language, 'citationVerifTitle')}</h3>
                     <div className="overflow-x-auto">
-                      <table className="table table-sm">
+                      <table className="table table-md">
                         <thead>
                           <tr>
-                            <th>Status</th>
-                            <th>Page / Clause</th>
-                            <th>Source Excerpt</th>
-                            <th>Action</th>
+                            <th>{t(language, 'colStatus')}</th>
+                            <th>{t(language, 'page')} / {t(language, 'clause')}</th>
+                            <th>{t(language, 'citedQuote')}</th>
+                            <th>{t(language, 'colAction')}</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -672,24 +759,24 @@ export function CaseWorkspacePage() {
                             <tr key={c.citation_id}>
                               <td>
                                 {c.verified ? (
-                                  <span className="badge badge-success badge-xs gap-1">
-                                    <CheckCircle2 className="w-3 h-3" /> Verified
+                                  <span className="badge badge-success badge-sm gap-1">
+                                    <CheckCircle2 className="w-3.5 h-3.5" /> {t(language, 'verified')}
                                   </span>
                                 ) : (
-                                  <span className="badge badge-warning badge-xs">Unverified</span>
+                                  <span className="badge badge-warning badge-sm">{t(language, 'unverified')}</span>
                                 )}
                               </td>
-                              <td className="text-xs whitespace-nowrap">
-                                Pg {c.page_number} {c.clause_number ? `• ${c.clause_number}` : ''}
+                              <td className="nb-meta whitespace-nowrap">
+                                {t(language, 'page')} {c.page_number} {c.clause_number ? `• ${c.clause_number}` : ''}
                               </td>
-                              <td className="text-xs max-w-md">{c.source_text}</td>
+                              <td className="nb-quote max-w-md">{c.source_text}</td>
                               <td>
                                 <button
                                   type="button"
-                                  className="btn btn-xs btn-ghost text-primary"
+                                  className="btn btn-sm btn-ghost text-primary"
                                   onClick={() => handleInspectCitation(c.document_id, c.page_number, c.source_text)}
                                 >
-                                  View Page
+                                  {t(language, 'viewPage')}
                                 </button>
                               </td>
                             </tr>
@@ -710,45 +797,42 @@ export function CaseWorkspacePage() {
             {!appeal ? (
               <div className="card bg-base-200 border border-base-300">
                 <div className="card-body items-center text-center py-10 space-y-3">
-                  <p className="text-sm text-base-content/75">
-                    Run the claim analysis first, then generate an evidence-backed appeal letter.
+                  <p className="nb-prose text-base-content/80">
+                    {t(language, 'noAppealYet')}
                   </p>
                   <button
                     type="button"
                     disabled={!analysis || busyAction === 'appeal'}
                     onClick={handleGenerateAppeal}
-                    className="btn btn-primary btn-sm"
+                    className="btn btn-primary btn-md"
                   >
-                    {busyAction === 'appeal' ? 'Generating...' : 'Generate Appeal Draft'}
+                    {busyAction === 'appeal' ? t(language, 'generating') : t(language, 'generateAppealDraft')}
                   </button>
                 </div>
               </div>
             ) : (
               <div className="grid lg:grid-cols-12 gap-5">
                 <div className="lg:col-span-8 card bg-base-100 border border-base-300">
-                  <div className="card-body p-5 space-y-4">
-                    <div className="alert alert-warning text-xs py-2">
-                      <span>
-                        <strong>Policyholder Review Required:</strong> Verify all dates, policy numbers, and factual
-                        details before exporting and submitting to your insurer.
-                      </span>
+                  <div className="card-body p-5 md:p-6 space-y-4">
+                    <div className="alert alert-warning text-sm py-3">
+                      <span>{t(language, 'policyholderReviewNotice')}</span>
                     </div>
 
                     <fieldset className="fieldset">
-                      <legend className="fieldset-legend">Subject Line</legend>
+                      <legend className="fieldset-legend text-sm font-semibold">{t(language, 'subjectLine')}</legend>
                       <input
                         type="text"
-                        className="input input-bordered w-full bg-base-100"
+                        className="input input-bordered w-full bg-base-100 text-base"
                         value={subjectLine}
                         onChange={(e) => setSubjectLine(e.target.value)}
                       />
                     </fieldset>
 
                     <fieldset className="fieldset">
-                      <legend className="fieldset-legend">Appeal Letter Body</legend>
+                      <legend className="fieldset-legend text-sm font-semibold">{t(language, 'appealLetterBody')}</legend>
                       <textarea
                         rows={16}
-                        className="textarea textarea-bordered w-full bg-base-100 font-serif text-sm leading-relaxed"
+                        className="textarea textarea-bordered w-full bg-base-100 font-serif text-base leading-relaxed"
                         value={letterBody}
                         onChange={(e) => setLetterBody(e.target.value)}
                       />
@@ -761,8 +845,8 @@ export function CaseWorkspacePage() {
                         checked={reviewChecked}
                         onChange={(e) => setReviewChecked(e.target.checked)}
                       />
-                      <span className="label-text text-sm">
-                        I have reviewed and verified all facts, policy numbers, and dates in this letter.
+                      <span className="label-text text-base">
+                        {t(language, 'appealVerifiedCheckbox')}
                       </span>
                     </label>
 
@@ -771,18 +855,18 @@ export function CaseWorkspacePage() {
                         type="button"
                         onClick={handleSaveAppeal}
                         disabled={busyAction === 'save-appeal'}
-                        className="btn btn-outline btn-sm gap-1.5"
+                        className="btn btn-outline gap-1.5"
                       >
                         <Save className="w-4 h-4" />
-                        Save Edits
+                        {t(language, 'saveEdits')}
                       </button>
                       <button
                         type="button"
                         onClick={() => api.downloadAppealPdf(appeal.appeal_id)}
-                        className="btn btn-primary btn-sm gap-1.5"
+                        className="btn btn-primary gap-1.5"
                       >
                         <Download className="w-4 h-4" />
-                        Export Appeal PDF
+                        {t(language, 'exportAppealPdf')}
                       </button>
                     </div>
                   </div>
@@ -791,11 +875,11 @@ export function CaseWorkspacePage() {
                 <div className="lg:col-span-4 space-y-4">
                   <div className="card bg-base-200 border border-base-300">
                     <div className="card-body p-5 space-y-3">
-                      <h3 className="font-bold text-base">Attachment Checklist</h3>
-                      <ul className="space-y-2 text-sm">
+                      <h3 className="font-bold">{t(language, 'attachmentChecklist')}</h3>
+                      <ul className="space-y-2 text-base">
                         {appeal.attachment_checklist.map((item, i) => (
                           <li key={i} className="flex items-start gap-2">
-                            <CheckCircle2 className="w-4 h-4 text-primary shrink-0 mt-0.5" />
+                            <CheckCircle2 className="w-4 h-4 text-primary shrink-0 mt-1" />
                             <span>{item}</span>
                           </li>
                         ))}
@@ -811,22 +895,22 @@ export function CaseWorkspacePage() {
         {/* TAB 4: AI ASSISTANT */}
         {tab === 'chat' && (
           <div className="card bg-base-100 border border-base-300">
-            <div className="card-body p-5 space-y-4">
+            <div className="card-body p-5 md:p-6 space-y-4">
               <div>
-                <h3 className="font-bold text-base">Case-Scoped AI Assistant</h3>
-                <p className="text-xs text-base-content/70">
-                  Answers are retrieved strictly from your uploaded documents for this case.
+                <h3 className="font-bold">{t(language, 'chatTitle')}</h3>
+                <p className="nb-meta text-base-content/75">
+                  {t(language, 'chatSubtitle')}
                 </p>
               </div>
 
               {!analysis ? (
-                <p className="text-sm text-base-content/70">Run Claim Analysis first to enable the case assistant.</p>
+                <p className="text-base text-base-content/75">{t(language, 'chatNeedAnalysis')}</p>
               ) : (
                 <>
-                  <div className="space-y-3 max-h-96 overflow-y-auto p-3 rounded-box bg-base-200 border border-base-300">
+                  <div className="space-y-3 max-h-[28rem] overflow-y-auto p-4 rounded-box bg-base-200 border border-base-300">
                     {messages.length === 0 ? (
-                      <p className="text-xs text-base-content/65">
-                        Ask a question about your policy clauses, waiting periods, or rejection grounds.
+                      <p className="nb-meta text-base-content/70">
+                        {t(language, 'chatEmptyHint')}
                       </p>
                     ) : (
                       messages.map((m) => (
@@ -835,7 +919,7 @@ export function CaseWorkspacePage() {
                           className={`chat ${m.role === 'user' ? 'chat-end' : 'chat-start'}`}
                         >
                           <div
-                            className={`chat-bubble text-sm ${
+                            className={`chat-bubble text-base leading-relaxed ${
                               m.role === 'user'
                                 ? 'chat-bubble-primary'
                                 : 'bg-base-100 text-base-content border border-base-300'
@@ -843,7 +927,7 @@ export function CaseWorkspacePage() {
                           >
                             <p className="whitespace-pre-wrap">{m.content}</p>
                             {m.uncertainty && (
-                              <p className="text-xs mt-2 opacity-75 italic">Note: {m.uncertainty}</p>
+                              <p className="nb-meta mt-2 opacity-80 italic">{m.uncertainty}</p>
                             )}
                             {m.citations && m.citations.length > 0 && (
                               <div className="mt-2 pt-2 border-t border-base-300 flex flex-wrap gap-1.5">
@@ -851,14 +935,14 @@ export function CaseWorkspacePage() {
                                   <button
                                     key={idx}
                                     type="button"
-                                    className="badge badge-xs badge-outline cursor-pointer"
+                                    className="badge badge-sm badge-outline cursor-pointer"
                                     onClick={() =>
                                       cit.document_id &&
                                       cit.page_number &&
                                       handleInspectCitation(cit.document_id, cit.page_number, cit.quote)
                                     }
                                   >
-                                    Pg {cit.page_number ?? '?'} {cit.clause_number ? `• ${cit.clause_number}` : ''}
+                                    {t(language, 'page')} {cit.page_number ?? '?'} {cit.clause_number ? `• ${cit.clause_number}` : ''}
                                   </button>
                                 ))}
                               </div>
@@ -872,8 +956,8 @@ export function CaseWorkspacePage() {
                   <form onSubmit={handleSendChat} className="flex gap-2">
                     <input
                       type="text"
-                      className="input input-bordered flex-1 bg-base-100"
-                      placeholder="Ask about a clause, waiting period, or missing document..."
+                      className="input input-bordered flex-1 bg-base-100 text-base"
+                      placeholder={t(language, 'chatPlaceholder')}
                       value={question}
                       onChange={(e) => setQuestion(e.target.value)}
                     />
@@ -883,7 +967,7 @@ export function CaseWorkspacePage() {
                       className="btn btn-primary gap-1.5"
                     >
                       <Send className="w-4 h-4" />
-                      Ask
+                      {t(language, 'askBtn')}
                     </button>
                   </form>
                 </>
@@ -897,33 +981,33 @@ export function CaseWorkspacePage() {
           <div className="space-y-4">
             {checklist.steps.map((step) => (
               <div key={step.step_number} className="card bg-base-100 border border-base-300">
-                <div className="card-body p-5 space-y-2">
+                <div className="card-body p-5 md:p-6 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="badge badge-primary badge-sm">
-                      Step {step.step_number}: {step.stage}
+                    <span className="badge badge-primary badge-md">
+                      {step.step_number}. {step.stage}
                     </span>
-                    <span className="text-xs font-medium text-base-content/70">{step.timeline}</span>
+                    <span className="nb-meta font-medium text-base-content/75">{step.timeline}</span>
                   </div>
-                  <h3 className="font-bold text-base">{step.title}</h3>
-                  <p className="text-sm text-base-content/85">{step.description}</p>
-                  <div className="text-xs space-y-1 bg-base-200 p-3 rounded-box border border-base-300">
+                  <h3 className="font-bold">{step.title}</h3>
+                  <p className="nb-prose text-base-content/90">{step.description}</p>
+                  <div className="nb-meta space-y-1.5 bg-base-200 p-4 rounded-box border border-base-300">
                     <div>
-                      <strong>Official Channel:</strong> {step.official_channel}
+                      <strong>{t(language, 'officialChannel')}</strong> {step.official_channel}
                     </div>
                     <div>
-                      <strong>Eligibility &amp; Limits:</strong> {step.eligibility_and_limits}
+                      <strong>{t(language, 'eligibilityLimits')}</strong> {step.eligibility_and_limits}
                     </div>
                   </div>
                   {step.attention_flag && (
-                    <div className="alert alert-warning text-xs py-2">
+                    <div className="alert alert-warning text-sm py-2.5">
                       <span>
-                        <strong>Deadline Attention:</strong> {step.attention_flag}
+                        <strong>{t(language, 'deadlineAttention')}</strong> {step.attention_flag}
                       </span>
                     </div>
                   )}
                   <div>
-                    <div className="text-xs font-semibold mb-1">Required Documents:</div>
-                    <ul className="list-disc pl-5 text-xs space-y-0.5 text-base-content/80">
+                    <div className="nb-meta font-semibold mb-1.5">{t(language, 'requiredDocs')}</div>
+                    <ul className="list-disc pl-5 text-base space-y-1 text-base-content/85">
                       {step.required_documents.map((d, i) => (
                         <li key={i}>{d}</li>
                       ))}
@@ -940,13 +1024,11 @@ export function CaseWorkspacePage() {
       {consentModalOpen && (
         <dialog open className="modal modal-open">
           <div className="modal-box bg-base-100 max-w-lg space-y-4">
-            <h3 className="font-bold text-lg">External AI Processing Consent</h3>
-            <p className="text-sm text-base-content/80 leading-relaxed">
-              NyayaBima uses Hybrid RAG locally to retrieve only the minimum relevant policy and rejection excerpts,
-              and redacts emails, phone numbers, and ID numbers before sending them for analysis. External free-tier
-              AI APIs are not guaranteed private or confidential under enterprise terms.
+            <h3 className="font-bold">{t(language, 'consentModalTitle')}</h3>
+            <p className="nb-prose text-base-content/85">
+              {t(language, 'consentModalDesc')}
             </p>
-            <div className="space-y-2 bg-base-200 p-3 rounded-box border border-base-300 text-sm">
+            <div className="space-y-2 bg-base-200 p-3.5 rounded-box border border-base-300 text-base">
               <label className="label cursor-pointer justify-start gap-3">
                 <input
                   type="checkbox"
@@ -954,7 +1036,7 @@ export function CaseWorkspacePage() {
                   checked={allowGemini}
                   onChange={(e) => setAllowGemini(e.target.checked)}
                 />
-                <span>Allow Google Gemini (Primary Free-Tier Provider)</span>
+                <span>{t(language, 'allowGemini')}</span>
               </label>
               <label className="label cursor-pointer justify-start gap-3">
                 <input
@@ -963,20 +1045,20 @@ export function CaseWorkspacePage() {
                   checked={allowGroq}
                   onChange={(e) => setAllowGroq(e.target.checked)}
                 />
-                <span>Allow Groq (Fallback Free-Tier Provider if primary fails)</span>
+                <span>{t(language, 'allowGroq')}</span>
               </label>
             </div>
             <div className="modal-action">
-              <button type="button" onClick={() => setConsentModalOpen(false)} className="btn btn-ghost btn-sm">
-                Cancel
+              <button type="button" onClick={() => setConsentModalOpen(false)} className="btn btn-ghost">
+                {t(language, 'cancelBtn')}
               </button>
               <button
                 type="button"
                 onClick={handleSaveConsent}
                 disabled={busyAction === 'consent'}
-                className="btn btn-primary btn-sm"
+                className="btn btn-primary"
               >
-                {busyAction === 'consent' ? 'Saving...' : 'Grant Consent & Continue'}
+                {busyAction === 'consent' ? t(language, 'saving') : t(language, 'grantConsentContinue')}
               </button>
             </div>
           </div>
@@ -988,34 +1070,36 @@ export function CaseWorkspacePage() {
         <dialog open className="modal modal-open">
           <div className="modal-box max-w-4xl bg-base-100">
             <div className="flex items-center justify-between pb-3 border-b border-base-300">
-              <h3 className="font-bold text-base">Source Document — Page {inspectModal.page}</h3>
+              <h3 className="font-bold">
+                {t(language, 'sourceDocPage')} {inspectModal.page}
+              </h3>
               <div className="flex items-center gap-2">
                 {inspectModal.pdfUrl && (
                   <a
                     href={`${inspectModal.pdfUrl}#page=${inspectModal.page}`}
                     target="_blank"
                     rel="noreferrer"
-                    className="btn btn-xs btn-outline gap-1"
+                    className="btn btn-sm btn-outline gap-1"
                   >
                     <ExternalLink className="w-3.5 h-3.5" />
-                    Open PDF in Tab
+                    {t(language, 'openPdfTab')}
                   </a>
                 )}
-                <button type="button" onClick={closeInspectModal} className="btn btn-xs btn-ghost">
-                  Close
+                <button type="button" onClick={closeInspectModal} className="btn btn-sm btn-ghost">
+                  {t(language, 'closeBtn')}
                 </button>
               </div>
             </div>
             <div className="py-4 space-y-3 max-h-[65vh] overflow-y-auto">
               {inspectModal.quote && (
-                <div className="p-3 rounded-box bg-base-200 border-l-4 border-l-primary text-xs">
-                  <strong>Cited Quote:</strong> “{inspectModal.quote}”
+                <div className="p-3.5 rounded-box bg-base-200 border-l-4 border-l-primary nb-quote">
+                  <strong>{t(language, 'citedQuote')}</strong> “{inspectModal.quote}”
                 </div>
               )}
               {inspectModal.chunks.map((ch) => (
-                <div key={ch.chunk_id} className="p-3 rounded-box bg-base-200 border border-base-300 text-xs space-y-1">
-                  <div className="font-semibold text-primary">
-                    {ch.section_heading || 'Section'} {ch.clause_number ? `• Clause ${ch.clause_number}` : ''}
+                <div key={ch.chunk_id} className="p-4 rounded-box bg-base-200 border border-base-300 text-base space-y-1.5">
+                  <div className="font-semibold text-primary nb-meta">
+                    {ch.section_heading || 'Section'} {ch.clause_number ? `• ${t(language, 'clause')} ${ch.clause_number}` : ''}
                   </div>
                   <p className="whitespace-pre-wrap leading-relaxed">{ch.extracted_text}</p>
                 </div>
@@ -1023,7 +1107,7 @@ export function CaseWorkspacePage() {
             </div>
           </div>
           <form method="dialog" className="modal-backdrop">
-            <button type="button" onClick={closeInspectModal}>close</button>
+            <button type="button" onClick={closeInspectModal}>{t(language, 'closeBtn')}</button>
           </form>
         </dialog>
       )}
@@ -1034,11 +1118,13 @@ export function CaseWorkspacePage() {
 function DropzoneCard({
   title,
   subtitle,
+  chooseLabel,
   busy,
   onSelectFile,
 }: {
   title: string;
   subtitle: string;
+  chooseLabel: string;
   busy: boolean;
   onSelectFile: (file: File) => void;
 }) {
@@ -1066,14 +1152,14 @@ function DropzoneCard({
         dragging ? 'border-primary bg-base-200' : 'border-base-300 bg-base-100 hover:border-primary/60'
       }`}
     >
-      <div className="card-body items-center text-center p-6 space-y-2">
+      <div className="card-body items-center text-center p-6 space-y-2.5">
         <UploadCloud className="w-8 h-8 text-primary" />
-        <h3 className="font-bold text-sm">{title}</h3>
-        <p className="text-xs text-base-content/70">{subtitle}</p>
+        <h3 className="font-bold text-base">{title}</h3>
+        <p className="nb-meta text-base-content/75">{subtitle}</p>
         {busy ? (
           <span className="loading loading-spinner loading-sm text-primary" />
         ) : (
-          <span className="btn btn-xs btn-outline btn-primary mt-1">Choose PDF or Drag &amp; Drop</span>
+          <span className="btn btn-sm btn-outline btn-primary mt-1">{chooseLabel}</span>
         )}
         <input
           type="file"

@@ -2,7 +2,7 @@ import json
 import re
 from uuid import UUID
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy.orm import Session
 
 from app.models import Document, DocumentChunk
@@ -56,6 +56,49 @@ class LLMEvidenceItem(BaseModel):
     quote: str | None = None
 
 
+def _normalize_text_field(value: object, field_name: str) -> str:
+    """Normalize string fields from LLM JSON: allow str, None, or flat list[str]; reject dicts/nested objects."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        if len(value) == 0:
+            return ""
+        normalized_items: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError(
+                    f"{field_name} list must contain only strings, got {type(item).__name__}."
+                )
+            stripped = item.strip()
+            if stripped:
+                normalized_items.append(stripped)
+        return "\n".join(normalized_items)
+    raise ValueError(f"{field_name} must be a string or list of strings, got {type(value).__name__}.")
+
+
+def _normalize_string_list(value: object, field_name: str) -> list[str]:
+    """Normalize list[str] fields from LLM JSON: allow None, str, or flat list[str]; reject dicts/nested objects."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        stripped = value.strip()
+        return [stripped] if stripped else []
+    if isinstance(value, list):
+        out: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError(
+                    f"{field_name} must contain only strings, got {type(item).__name__}."
+                )
+            stripped = item.strip()
+            if stripped:
+                out.append(stripped)
+        return out
+    raise ValueError(f"{field_name} must be a list of strings, got {type(value).__name__}.")
+
+
 class LLMAnalysisOutput(BaseModel):
     rejection_reason: str
     plain_language_summary: str
@@ -66,6 +109,16 @@ class LLMAnalysisOutput(BaseModel):
     missing_information: list[str] = Field(default_factory=list)
     appeal_recommendations: list[str] = Field(default_factory=list)
     uncertainty_notes: str = ""
+
+    @field_validator("uncertainty_notes", mode="before")
+    @classmethod
+    def validate_uncertainty_notes(cls, value: object) -> str:
+        return _normalize_text_field(value, "uncertainty_notes")
+
+    @field_validator("missing_information", "appeal_recommendations", mode="before")
+    @classmethod
+    def validate_string_lists(cls, value: object, info) -> list[str]:
+        return _normalize_string_list(value, info.field_name)
 
 
 def _normalize(text: str) -> str:
@@ -231,9 +284,9 @@ def run_claim_analysis(
         "- contradicting_evidence (list of same)\n"
         "- conditional_evidence (list of same)\n"
         "- neutral_evidence (list of same)\n"
-        "- missing_information (list of strings)\n"
-        "- appeal_recommendations (list of strings)\n"
-        "- uncertainty_notes (string)"
+        "- missing_information (JSON array of strings)\n"
+        "- appeal_recommendations (JSON array of strings)\n"
+        "- uncertainty_notes (single plain string, NOT an array/list; use \"\" if none)"
     )
 
     ai_resp = active_manager.generate_structured(

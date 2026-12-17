@@ -4,12 +4,13 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import Analysis, AnonymousSession, Citation
+from app.models import Analysis, AnonymousSession, Citation, ClaimCase
 from app.routers.cases import get_owned_case
-from app.schemas import AnalysisOut, AnalyzeCaseRequest, CitationOut
+from app.schemas import AnalysisOut, AnalyzeCaseRequest, CitationOut, TranslateAnalysisRequest
 from app.security import check_ai_quota_and_increment, get_current_session
 from app.services.ai import AINonRetryableError, AIUnavailableError
 from app.services.analyzer import run_claim_analysis
+from app.services.translator import get_cached_translation, translate_analysis_fields
 
 router = APIRouter(tags=["analysis"])
 
@@ -116,5 +117,73 @@ def get_analysis(
 
     citations = db.query(Citation).filter(Citation.analysis_id == analysis.analysis_id).all()
     out = AnalysisOut.model_validate(analysis)
+    out.citations = [CitationOut.model_validate(c) for c in citations]
+    return out
+
+
+@router.post("/api/analysis/{analysis_id}/translate", response_model=AnalysisOut)
+def translate_analysis(
+    analysis_id: UUID,
+    payload: TranslateAnalysisRequest,
+    db: Session = Depends(get_db),
+    session: AnonymousSession = Depends(get_current_session),
+):
+    """Translate existing analysis explanations on-demand without re-running RAG or overwriting original DB records."""
+    analysis = (
+        db.query(Analysis)
+        .filter(Analysis.analysis_id == analysis_id, Analysis.user_id == session.owner_id)
+        .first()
+    )
+    if not analysis:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Analysis not found.")
+
+    citations = db.query(Citation).filter(Citation.analysis_id == analysis.analysis_id).all()
+    if payload.language == analysis.language:
+        out = AnalysisOut.model_validate(analysis)
+        out.citations = [CitationOut.model_validate(c) for c in citations]
+        return out
+
+    cached = get_cached_translation(str(analysis.analysis_id), payload.language)
+    if cached is None:
+        case = (
+            db.query(ClaimCase)
+            .filter(ClaimCase.case_id == analysis.case_id, ClaimCase.user_id == session.owner_id)
+            .first()
+        )
+        if not case or not case.ai_consent_granted or not case.ai_allowed_providers:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Explicit AI processing consent is required before translating analysis via external AI providers.",
+            )
+        check_ai_quota_and_increment(session, db)
+        allowed = set(case.ai_allowed_providers)
+    else:
+        allowed = set()
+
+    try:
+        translated_fields, _ = translate_analysis_fields(
+            analysis,
+            target_language=payload.language,
+            allowed_providers=allowed,
+        )
+    except AIUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    except AINonRetryableError as exc:
+        code = status.HTTP_400_BAD_REQUEST if exc.code == "bad_request" else status.HTTP_502_BAD_GATEWAY
+        raise HTTPException(status_code=code, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Translation failed: {exc}")
+
+    out = AnalysisOut.model_validate(analysis)
+    out.rejection_reason = translated_fields["rejection_reason"]
+    out.plain_language_summary = translated_fields["plain_language_summary"]
+    out.supporting_evidence = translated_fields["supporting_evidence"]
+    out.contradicting_evidence = translated_fields["contradicting_evidence"]
+    out.conditional_evidence = translated_fields["conditional_evidence"]
+    out.neutral_evidence = translated_fields["neutral_evidence"]
+    out.missing_information = translated_fields["missing_information"]
+    out.appeal_recommendations = translated_fields["appeal_recommendations"]
+    out.uncertainty_notes = translated_fields["uncertainty_notes"]
+    out.language = payload.language
     out.citations = [CitationOut.model_validate(c) for c in citations]
     return out

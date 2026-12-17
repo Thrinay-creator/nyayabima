@@ -119,6 +119,10 @@ class AnalyzeCaseRequest(BaseModel):
     language: LanguageCode | None = None
 
 
+class TranslateAnalysisRequest(BaseModel):
+    language: LanguageCode
+
+
 class AnalysisOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

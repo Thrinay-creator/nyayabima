@@ -135,6 +135,7 @@ def update_ai_consent(
 @router.get("/{case_id}/checklist", response_model=EscalationChecklistOut)
 def get_case_checklist(
     case_id: UUID,
+    language: str | None = None,
     db: Session = Depends(get_db),
     session: AnonymousSession = Depends(get_current_session),
 ):
@@ -145,7 +146,8 @@ def get_case_checklist(
         .order_by(Analysis.created_at.desc())
         .first()
     )
-    return build_escalation_checklist(case, latest_analysis)
+    target_lang = language if language in ("en", "hi", "te") else case.preferred_language
+    return build_escalation_checklist(case, latest_analysis, language=target_lang)
 
 
 @router.delete("/{case_id}", status_code=status.HTTP_204_NO_CONTENT)

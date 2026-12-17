@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 import logging
+import threading
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -9,12 +10,16 @@ from app.models import AnonymousSession, Document, User
 from app.services.storage import delete_private_pdf
 
 logger = logging.getLogger(__name__)
+_local_cleanup_lock = threading.Lock()
 
 
 def cleanup_expired_sessions(db: Session) -> int:
     """Idempotently delete expired anonymous sessions and cascade-remove all owned records & PDFs."""
+    is_pg = bool(db.bind and db.bind.dialect.name == "postgresql")
+    if not is_pg and not _local_cleanup_lock.acquire(blocking=False):
+        return 0
     try:
-        if db.bind and db.bind.dialect.name == "postgresql":
+        if is_pg:
             locked = db.execute(text("SELECT pg_try_advisory_xact_lock(948272)")).scalar()
             if not locked:
                 logger.info("Expired-session cleanup skipped: another worker holds the lock.")
@@ -40,6 +45,12 @@ def cleanup_expired_sessions(db: Session) -> int:
         db.rollback()
         logger.warning("Expired-session cleanup failed (%s).", type(exc).__name__)
         return 0
+    finally:
+        if not is_pg and _local_cleanup_lock.locked():
+            try:
+                _local_cleanup_lock.release()
+            except RuntimeError:
+                pass
 
 
 if __name__ == "__main__":
