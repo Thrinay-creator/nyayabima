@@ -1,0 +1,62 @@
+services:
+  - type: web
+    name: nyayabima-api-staging
+    runtime: docker
+    region: frankfurt
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    healthCheckPath: /api/health
+    autoDeploy: false
+    envVars:
+      - key: ENVIRONMENT
+        value: staging
+      - key: DEBUG
+        value: "false"
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: STORAGE_BACKEND
+        value: postgres_bytea
+      - key: MAX_TOTAL_STORAGE_MB
+        value: "250"
+      - key: STORAGE_WARNING_THRESHOLD_PCT
+        value: "80"
+      - key: SESSION_TTL_DAYS
+        value: "7"
+      - key: MAX_CASES_PER_SESSION
+        value: "5"
+      - key: MAX_DOCS_PER_CASE
+        value: "6"
+      - key: MAX_AI_REQUESTS_PER_SESSION
+        value: "25"
+      - key: MAX_UPLOAD_SIZE_MB
+        value: "10"
+      - key: AI_PROVIDER_MODE
+        value: fallback
+      - key: AI_PRIMARY_PROVIDER
+        value: groq
+      - key: AI_FALLBACK_PROVIDER
+        value: gemini
+      - key: AI_ENABLE_FALLBACK
+        value: "true"
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-20b
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      - key: TESSERACT_CMD
+        value: /usr/bin/tesseract
+      - key: OCR_LANGUAGES
+        value: eng+hin+tel
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: FRONTEND_ORIGINS
+        sync: false
+      - key: CLEANUP_CRON_TOKEN
+        sync: false
+      - key: TRUSTED_PROXY_IPS
+        value: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1

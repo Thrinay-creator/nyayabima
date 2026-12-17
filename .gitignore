@@ -1,0 +1,19 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.db
+
+# Private uploaded documents
+storage/
+test_storage/
+
+# Node / Frontend
+node_modules/
+dist/
